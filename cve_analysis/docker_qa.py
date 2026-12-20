@@ -1,0 +1,253 @@
+import os, glob, json, subprocess
+from config import (
+    BASE_DIR, SANDBOX_BASE, VERIFIED_REPORT_DIR, VERIFIED_DATASET, PROCESSED_LOG,
+    VERDICT_VULN_TAG, VERDICT_SAFE_TAG, VULN_KEYWORDS, SAFE_KEYWORDS, ask_ollama
+)
+
+BASE_IMAGE_NAME = "sec-qa-base"
+BASE_IMAGE_DIR = os.path.join(BASE_DIR, "base_image")
+
+CRASH_SIGNATURES = (
+    "AddressSanitizer",
+    "UndefinedBehaviorSanitizer",
+    "LeakSanitizer",
+    "runtime error:",
+    "stack-buffer-overflow",
+    "heap-buffer-overflow",
+    "use-after-free",
+    "double-free",
+    "Segmentation fault",
+    "AssertionError",
+    "Assertion `",
+    "VULN_CONFIRMED",
+)
+
+EXEC_ERROR_SIGNATURES = (
+    "command not found",
+    "No such file or directory",
+    "SyntaxError:",
+    "IndentationError:",
+    "Permission denied",
+)
+
+def _load_processed():
+    if os.path.exists(PROCESSED_LOG):
+        try:
+            with open(PROCESSED_LOG, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+    return {}
+
+def _save_processed(processed):
+    with open(PROCESSED_LOG, "w", encoding="utf-8") as f:
+        json.dump(processed, f, ensure_ascii=False, indent=2)
+
+def is_candidate_report(text):
+    """Checks structured VERDICT tags first, falling back to keywords for legacy reports."""
+    if VERDICT_SAFE_TAG in text:
+        return False
+    if VERDICT_VULN_TAG in text:
+        return True
+    lower_text = text.lower()
+    return (not any(s in lower_text for s in SAFE_KEYWORDS)) and any(k in lower_text for k in VULN_KEYWORDS)
+
+def is_confirmed_crash(returncode, combined_out):
+    """Confirms as True Positive only on genuine runtime crashes, sanitizer hits, or explicit reproduction signatures, excluding compile/env errors."""
+    if returncode in (126, 127):
+        return False
+    if any(err in combined_out for err in EXEC_ERROR_SIGNATURES):
+        return False
+    if any(sig in combined_out for sig in CRASH_SIGNATURES):
+        return True
+    # Signal-based crashes (e.g., 134 SIGABRT, 139 SIGSEGV, 136 SIGFPE)
+    if returncode < 0 or returncode >= 128:
+        return True
+    return False
+
+def ensure_base_image(image_name=BASE_IMAGE_NAME, base_dir=BASE_IMAGE_DIR):
+    """Automatically builds the local base image from base_image/Dockerfile if missing."""
+    inspect = subprocess.run(
+        ["docker", "image", "inspect", image_name],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    if inspect.returncode == 0:
+        return True
+
+    dockerfile_path = os.path.join(base_dir, "Dockerfile")
+    if not os.path.exists(dockerfile_path):
+        print(f"[!] Base image '{image_name}' is missing and Dockerfile not found: {dockerfile_path}")
+        return False
+
+    print(f"[*] Base image '{image_name}' not found locally; starting automatic build... ({base_dir})")
+    print("[*] This runs only once and may take a few minutes to install packages.")
+    build = subprocess.run(["docker", "build", "-t", image_name, base_dir])
+    if build.returncode != 0:
+        print(f"[!] Failed to build base image '{image_name}'. Please check network connectivity and Docker status.")
+        return False
+
+    print(f"[*] Base image '{image_name}' build complete!\n")
+    return True
+
+def run_docker_qa_pipeline(target_result_dir):
+    print("\n" + "=" * 60)
+    print("[Phase 2] Selecting Suspected Vulnerability Reports & Starting Docker Sandbox QA")
+    print("=" * 60)
+
+    docker_check = subprocess.run(["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if docker_check.returncode != 0:
+        print("[!] Docker is not running. Please start Docker Desktop (or OrbStack/Colima) and try again.")
+        return
+
+    if not ensure_base_image():
+        return
+
+    candidates = []
+    for md_file in sorted(glob.glob(f"{target_result_dir}/*.md")):
+        with open(md_file, "r", encoding="utf-8") as f:
+            text = f.read()
+        if is_candidate_report(text):
+            candidates.append((md_file, text))
+
+    print(f"[*] Selected {len(candidates)} suspected vulnerability reports from analysis results.\n")
+    if not candidates:
+        print("[*] No suspected vulnerability items to verify; exiting pipeline.")
+        return
+
+    processed = _load_processed()
+    confirmed_count = 0
+
+    for idx, (md_path, report_text) in enumerate(candidates, 1):
+        case_name = os.path.splitext(os.path.basename(md_path))[0]
+        verified_md_path = os.path.join(VERIFIED_REPORT_DIR, f"{case_name}_VERIFIED.md")
+
+        if os.path.exists(verified_md_path) or case_name in processed:
+            prev_status = processed.get(case_name, "verified")
+            print(f"[{idx}/{len(candidates)}] Skipped (already processed: {prev_status}): {case_name}")
+            continue
+
+        work_dir = os.path.join(SANDBOX_BASE, case_name)
+        os.makedirs(work_dir, exist_ok=True)
+        print(f"[{idx}/{len(candidates)}] Running isolated verification: {case_name}")
+
+        gen_prompt = f"""Based on the following security analysis report, write minimal test code, build/run commands, and secure patch code
+to reproduce and verify the defect (boundary error, memory leak, unhandled exception, etc.) using AddressSanitizer or a unit test.
+Always separate the build (compile) step and run step; for Python/scripts that require no build, set build_cmd to an empty string ("").
+Respond strictly in the following JSON format only:
+{{
+  "test_filename": "test_vuln.c",
+  "test_code": "unit test source code...",
+  "build_cmd": "clang -fsanitize=address,undefined -g test_vuln.c -o test_bin",
+  "run_cmd": "./test_bin",
+  "root_cause_summary": "Summary of which code/logic causes the flaw",
+  "secure_patch": "Fixed secure coding patch code"
+}}
+
+[Analysis Report]
+{report_text[:6000]}
+"""
+        try:
+            raw_resp = ask_ollama(gen_prompt, response_format="json")
+            json_str = raw_resp[raw_resp.find("{"):raw_resp.rfind("}") + 1]
+            spec = json.loads(json_str)
+            required_keys = ("test_filename", "test_code", "run_cmd", "root_cause_summary", "secure_patch")
+            if not all(k in spec for k in required_keys):
+                raise ValueError(f"Missing required keys: {required_keys}")
+            safe_test_filename = os.path.basename(spec["test_filename"].strip())
+            if not safe_test_filename or safe_test_filename in (".", ".."):
+                raise ValueError(f"Invalid filename: {spec['test_filename']}")
+            build_cmd = (spec.get("build_cmd") or "").strip()
+            run_cmd = spec["run_cmd"].strip()
+        except Exception as e:
+            print(f"  -> [Skipped] Failed to generate test spec: {e}")
+            processed[case_name] = "spec_error"
+            _save_processed(processed)
+            continue
+
+        dockerfile_lines = [
+            "FROM sec-qa-base",
+            "WORKDIR /app",
+            f"COPY {safe_test_filename} /app/",
+        ]
+        if build_cmd:
+            dockerfile_lines.append(f"RUN {build_cmd}")
+
+        with open(os.path.join(work_dir, "Dockerfile"), "w", encoding="utf-8") as df:
+            df.write("\n".join(dockerfile_lines) + "\n")
+
+        with open(os.path.join(work_dir, safe_test_filename), "w", encoding="utf-8") as tf:
+            tf.write(spec["test_code"])
+
+        image_tag = f"qa-verify-{idx}"
+        try:
+            # Step 1: Isolated compile/build (build failures are not counted as TP to prevent false positives)
+            subprocess.run(
+                ["docker", "build", "--network=none", "-t", image_tag, work_dir],
+                check=True, capture_output=True, text=True, timeout=60
+            )
+            # Step 2: Isolated execution of test binary/script
+            proc = subprocess.run(
+                ["docker", "run", "--rm", "--network", "none", "--memory=2g", "--cpus=1", image_tag, "/bin/sh", "-c", run_cmd],
+                capture_output=True, text=True, timeout=30
+            )
+
+            combined_out = (proc.stdout + "\n" + proc.stderr).strip()
+            if is_confirmed_crash(proc.returncode, combined_out):
+                confirmed_count += 1
+                print(f"  -> [True Positive Confirmed!] Flaw reproduced (exit={proc.returncode}). Saving to verified report and training dataset.")
+
+                final_report = f"""# [Verified] In-Depth Vulnerability Analysis & Patch Report: `{case_name}`
+
+## 1. Root Cause
+{spec['root_cause_summary']}
+
+## 2. Docker Sandbox Reproduction Log
+```text
+{combined_out[:2000]}
+```
+
+## 3. Secure Coding Patch Code
+```
+{spec['secure_patch']}
+```
+
+---
+## 4. Original Stage 1 Analysis
+{report_text}
+"""
+                with open(verified_md_path, "w", encoding="utf-8") as vf:
+                    vf.write(final_report)
+
+                train_record = {
+                    "messages": [
+                        {"role": "system", "content": "You are a security researcher who analyzes root causes of code security flaws and provides secure coding patches."},
+                        {"role": "user", "content": f"Explain the root cause, trigger mechanism, and remediation patch for the security flaw in the following code.\n\n{report_text[:3000]}"},
+                        {"role": "assistant", "content": f"### Root Cause\n{spec['root_cause_summary']}\n\n### Verification Log Summary\n{combined_out[:800]}\n\n### Secure Coding Patch\n```\n{spec['secure_patch']}\n```"}
+                    ]
+                }
+                with open(VERIFIED_DATASET, "a", encoding="utf-8") as jf:
+                    jf.write(json.dumps(train_record, ensure_ascii=False) + "\n")
+
+                processed[case_name] = "verified"
+            else:
+                print(f"  -> [False Positive Excluded] Flaw was not reproduced in sandbox test (exit={proc.returncode}).")
+                processed[case_name] = "false_positive"
+
+        except subprocess.CalledProcessError as e:
+            err_msg = (e.stderr or e.stdout or "").strip().splitlines()[-3:]
+            print(f"  -> [Compile/Build Failed] Reason: {' | '.join(err_msg)}")
+            processed[case_name] = "compile_error"
+        except subprocess.TimeoutExpired:
+            print("  -> [Timeout] Container build or execution timed out.")
+            processed[case_name] = "timeout"
+        except Exception as e:
+            print(f"  -> [Error] Exception during Docker execution: {e}")
+            processed[case_name] = "runtime_error"
+        finally:
+            _save_processed(processed)
+            subprocess.run(["docker", "rmi", "-f", image_tag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    print(f"\n[Full Pipeline Complete]")
+    print(f" - Final Confirmed True Positives: {confirmed_count}")
+    print(f" - Verified Reports Directory    : {VERIFIED_REPORT_DIR}")
+    print(f" - Curated Fine-Tuning Dataset   : {VERIFIED_DATASET}")
