@@ -1,4 +1,4 @@
-import os, glob, json, subprocess
+import os, re, glob, json, subprocess
 from config import (
     BASE_DIR, TARGET_DIR, SANDBOX_BASE, VERIFIED_REPORT_DIR, FP_REPORT_DIR,
     VERIFIED_DATASET, TP_RAW_DATASET, FP_DATASET, PROCESSED_LOG,
@@ -9,9 +9,11 @@ BASE_IMAGE_NAME = "sec-qa-base"
 BASE_IMAGE_DIR = os.path.join(BASE_DIR, "base_image")
 
 CRASH_SIGNATURES = (
-    "AddressSanitizer",
-    "UndefinedBehaviorSanitizer",
-    "LeakSanitizer",
+    "ERROR: AddressSanitizer:",
+    "SUMMARY: AddressSanitizer:",
+    "ERROR: LeakSanitizer:",
+    "SUMMARY: LeakSanitizer:",
+    "UndefinedBehaviorSanitizer:",
     "runtime error:",
     "stack-buffer-overflow",
     "heap-buffer-overflow",
@@ -25,6 +27,7 @@ CRASH_SIGNATURES = (
 
 EXEC_ERROR_SIGNATURES = (
     "command not found",
+    ": not found",
     "No such file or directory",
     "file not found",
     "fatal error:",
@@ -35,6 +38,16 @@ EXEC_ERROR_SIGNATURES = (
     "ModuleNotFoundError:",
     "ImportError:",
     "Permission denied",
+)
+
+FAKE_RUN_CMD_PATTERNS = (
+    "echo ",
+    "printf ",
+    "AddressSanitizer",
+    "LeakSanitizer",
+    "UndefinedBehaviorSanitizer",
+    "Segmentation fault",
+    "VULN_CONFIRMED",
 )
 
 def _load_processed():
@@ -115,8 +128,8 @@ def _resolve_project_path(target_result_dir=None, case_name=""):
                 return cand_dir
     return ""
 
-def _collect_include_flags(project_path, case_name=""):
-    """Builds -I/src/... flags for the target file's directory and project header directories."""
+def _collect_include_flags(project_path, case_name="", test_code=""):
+    """Builds concise -I/project/... flags for the target file's directory, common include dirs, and headers referenced in test_code."""
     if not project_path or not os.path.isdir(project_path):
         return ""
     inc_dirs = []
@@ -124,7 +137,7 @@ def _collect_include_flags(project_path, case_name=""):
 
     def _add(rel_dir):
         norm = rel_dir.replace("\\", "/").strip("/")
-        path_in_container = f"/src/{norm}" if norm else "/src"
+        path_in_container = f"/project/{norm}" if norm else "/project"
         if path_in_container not in seen:
             seen.add(path_in_container)
             inc_dirs.append(path_in_container)
@@ -135,27 +148,31 @@ def _collect_include_flags(project_path, case_name=""):
         if rel_dir and os.path.isdir(os.path.join(project_path, rel_dir)):
             _add(rel_dir)
 
-    # 2) Common top-level include dirs + project root
-    for common in ("include", "inc", "src/include", "src/util", "src/global", "src"):
+    # 2) Common include/shared library directories + project root
+    for common in ("include", "inc", "src/include", "src/util", "src/global"):
         if os.path.isdir(os.path.join(project_path, common)):
             _add(common)
     _add("")
 
-    # 3) Any additional directories containing .h/.hpp headers (capped to avoid huge CLI)
-    for root, dirs, files in os.walk(project_path):
-        dirs[:] = [d for d in sorted(dirs) if d not in (".git", "build", "dist", "node_modules")]
-        if any(f.endswith((".h", ".hpp")) for f in files):
-            _add(os.path.relpath(root, project_path))
-        if len(inc_dirs) >= 20:
-            break
+    # 3) Only add extra directories if they contain a header explicitly #included in test_code
+    needed_headers = set(re.findall(r'#include\s+"([^"]+)"', test_code or ""))
+    if needed_headers:
+        for root, dirs, files in os.walk(project_path):
+            dirs[:] = [d for d in sorted(dirs) if d not in (".git", "build", "dist", "node_modules")]
+            for h in list(needed_headers):
+                if os.path.basename(h) in files:
+                    _add(os.path.relpath(root, project_path))
+                    needed_headers.discard(h)
+            if not needed_headers:
+                break
 
     return " ".join(f"-I{d}" for d in inc_dirs)
 
 def _append_include_flags(build_cmd, include_flags):
-    """Appends project -I/src/... include flags to C/C++ compiler commands if not already present."""
+    """Appends project -I/project/... include flags to C/C++ compiler commands if not already present."""
     if not build_cmd or not include_flags:
         return build_cmd
-    if "-I/src" in build_cmd:
+    if "-I/project" in build_cmd:
         return build_cmd
     if any(cc in build_cmd for cc in ("clang", "gcc", "g++", "cc ")):
         return f"{build_cmd} {include_flags}"
@@ -164,11 +181,11 @@ def _append_include_flags(build_cmd, include_flags):
 def _build_manual_verification_section(case_name, test_filename, test_code, build_cmd, run_cmd, work_dir, project_path=""):
     """Generates a Stage 3 manual verification guide containing the exact test code and reproduction commands."""
     lang = _detect_code_fence_lang(test_filename)
-    include_flags = _collect_include_flags(project_path, case_name)
+    include_flags = _collect_include_flags(project_path, case_name, test_code=test_code)
     effective_build = _append_include_flags(build_cmd, include_flags)
     combined_cmd = f"{effective_build} && {run_cmd}" if effective_build else run_cmd
-    src_mount = f' -v "{project_path}:/src:ro"' if project_path else ""
-    src_note = f"\n- **Original Source Mounted (Read-Only)**: `{project_path}` -> `/src`" if project_path else ""
+    src_mount = f' -v "{project_path}:/project:ro"' if project_path else ""
+    src_note = f"\n- **Original Source Mounted (Read-Only)**: `{project_path}` -> `/project`" if project_path else ""
 
     return f"""- **Test File**: `{test_filename}`
 - **Sandbox Directory**: `{work_dir}`{src_note}
@@ -254,17 +271,18 @@ def run_docker_qa_pipeline(target_result_dir):
         work_dir = os.path.join(SANDBOX_BASE, case_name)
         os.makedirs(work_dir, exist_ok=True)
         project_path = _resolve_project_path(target_result_dir, case_name)
-        include_flags = _collect_include_flags(project_path, case_name)
         rel_target_file = case_name.replace("__", "/")
         print(f"[{idx}/{len(candidates)}] Running isolated verification: {case_name}")
 
         src_ctx_note = (
-            f"1. The original project source tree is mounted read-only at `/src` (target file: `/src/{rel_target_file}`). "
-            f"Include flags `{include_flags}` are automatically added for C/C++ builds.\n"
-            "2. You may `#include` headers from `/src` if needed, or inline the minimal target function/struct logic if linking external object files is unnecessary."
+            f"1. The original project source tree is mounted read-only at `/project` (target file: `/project/{rel_target_file}`). "
+            "Relevant `-I/project/...` include flags are automatically added for C/C++ builds.\n"
+            "2. You may `#include` headers from `/project` if needed, or inline the minimal target function/struct logic if linking external object files is unnecessary.\n"
+            "3. NEVER use `echo` or `printf` in `run_cmd` to fake sanitizer or crash messages — `run_cmd` must only execute the compiled binary or test script."
             if project_path else
             "1. The isolated Docker container ONLY contains your single test file (`test_filename`).\n"
-            "2. Inline only the minimal vulnerable function/struct logic using standard library headers (`<stdio.h>`, `<stdlib.h>`, `<string.h>`, etc.)."
+            "2. Inline only the minimal vulnerable function/struct logic using standard library headers (`<stdio.h>`, `<stdlib.h>`, `<string.h>`, etc.).\n"
+            "3. NEVER use `echo` or `printf` in `run_cmd` to fake sanitizer or crash messages — `run_cmd` must only execute the compiled binary or test script."
         )
 
         gen_prompt = f"""Based on the following security analysis report, write a minimal test program, build/run commands, and secure patch code
@@ -310,6 +328,9 @@ Respond strictly in the following JSON format only:
                 elif ext == ".rs":
                     build_cmd = f"rustc {safe_test_filename} -o test_bin"
                     run_cmd = "./test_bin"
+            if any(pat in run_cmd for pat in FAKE_RUN_CMD_PATTERNS):
+                raise ValueError(f"Rejected suspicious run_cmd containing fake output: {run_cmd}")
+            include_flags = _collect_include_flags(project_path, case_name, test_code=spec["test_code"])
         except Exception as e:
             print(f"  -> [Skipped] Failed to generate test spec: {e}")
             processed[case_name] = "spec_error"
@@ -334,7 +355,7 @@ Respond strictly in the following JSON format only:
             "-v", f"{work_dir}:/work",
         ]
         if project_path:
-            docker_base_cmd += ["-v", f"{project_path}:/src:ro"]
+            docker_base_cmd += ["-v", f"{project_path}:/project:ro"]
         docker_base_cmd += ["-w", "/work", BASE_IMAGE_NAME, "/bin/sh", "-c"]
 
         try:
@@ -449,6 +470,9 @@ Executing the verification test inside the isolated Docker environment did not r
         except subprocess.TimeoutExpired:
             print("  -> [Timeout] Container build or execution timed out.")
             processed[case_name] = "timeout"
+            if any(pat in run_cmd for pat in FAKE_RUN_CMD_PATTERNS):
+                raise ValueError(f"Rejected suspicious run_cmd containing fake output: {run_cmd}")
+            include_flags = _collect_include_flags(project_path, case_name, test_code=spec["test_code"])
         except Exception as e:
             print(f"  -> [Error] Exception during Docker execution: {e}")
             processed[case_name] = "runtime_error"
