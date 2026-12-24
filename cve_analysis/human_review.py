@@ -25,7 +25,7 @@ from config import (
     TP_RAW_DATASET, FP_DATASET, HUMAN_DATASET, HUMAN_REVIEW_CSV,
     VERIFIED_DATASET, PROCESSED_LOG
 )
-from docker_qa import _build_manual_verification_section
+from docker_qa import _build_manual_verification_section, _resolve_project_path
 
 
 def _load_dedup_jsonl(path):
@@ -50,11 +50,12 @@ def _inspect_sandbox_case(case_name):
     """Reads the generated test file and build/run metadata from sandbox_runs/<case_name>/."""
     work_dir = os.path.join(SANDBOX_BASE, case_name)
     if not os.path.isdir(work_dir):
-        return None, "", "", "", work_dir
+        return None, "", "", "", work_dir, ""
 
     test_filename = None
     build_cmd = ""
     run_cmd = ""
+    project_path = ""
 
     # 1) Prefer qa_meta.json if saved by docker_qa.py
     meta_path = os.path.join(work_dir, "qa_meta.json")
@@ -64,8 +65,12 @@ def _inspect_sandbox_case(case_name):
             test_filename = meta.get("test_filename") or None
             build_cmd = (meta.get("build_cmd") or "").strip()
             run_cmd = (meta.get("run_cmd") or "").strip()
+            project_path = (meta.get("project_path") or "").strip()
         except Exception:
             pass
+
+    if not project_path or not os.path.isdir(project_path):
+        project_path = _resolve_project_path(case_name=case_name)
 
     # 2) Fallback: parse Dockerfile
     dockerfile_path = os.path.join(work_dir, "Dockerfile")
@@ -117,7 +122,7 @@ def _inspect_sandbox_case(case_name):
             else:
                 run_cmd = "./test_bin"
 
-    return test_filename, test_code, build_cmd, run_cmd, work_dir
+    return test_filename, test_code, build_cmd, run_cmd, work_dir, project_path
 
 
 def backfill_verified_reports(force=False):
@@ -141,14 +146,14 @@ def backfill_verified_reports(force=False):
             continue
 
         case_name = os.path.basename(md_path)[:-len("_VERIFIED.md")]
-        test_filename, test_code, build_cmd, run_cmd, work_dir = _inspect_sandbox_case(case_name)
+        test_filename, test_code, build_cmd, run_cmd, work_dir, project_path = _inspect_sandbox_case(case_name)
         if not test_filename or not test_code.strip():
             print(f"  [!] Sandbox test code not found for: {case_name} ({work_dir})")
             missing += 1
             continue
 
         manual_guide = _build_manual_verification_section(
-            case_name, test_filename, test_code, build_cmd, run_cmd, work_dir
+            case_name, test_filename, test_code, build_cmd, run_cmd, work_dir, project_path=project_path
         )
         section = f"## Manual Human Verification Guide & Test Code (Stage 3)\n{manual_guide}\n"
 
@@ -215,7 +220,7 @@ def export_review_csv(out_csv=HUMAN_REVIEW_CSV):
     # Put Stage 2 verified cases first so reviewers prioritize them
     sorted_items = sorted(cases.items(), key=lambda kv: (0 if kv[1][0] == "verified" else 1, kv[0]))
     for idx, (cname, (st, rep_path)) in enumerate(sorted_items, 1):
-        test_filename, _, _, _, work_dir = _inspect_sandbox_case(cname)
+        test_filename, _, _, _, work_dir, _ = _inspect_sandbox_case(cname)
         hv, hcwe, hreason = prev_human.get(cname, ("", "", ""))
         rows.append({
             "no": idx,

@@ -1,4 +1,4 @@
-import os, sys, time
+import os, sys, json, time
 from config import TARGET_DIR, RESULT_DIR, TARGET_EXTS, IGNORE_DIRS, MAX_FILE_BYTES, ask_ollama
 
 def run_static_audit():
@@ -77,6 +77,8 @@ def run_static_audit():
 
     project_result_dir = os.path.join(RESULT_DIR, f"{selected_project}_{scope_label}")
     os.makedirs(project_result_dir, exist_ok=True)
+    with open(os.path.join(project_result_dir, "audit_meta.json"), "w", encoding="utf-8") as mf:
+        json.dump({"project": selected_project, "project_path": project_path, "scope": scope_label}, mf, ensure_ascii=False, indent=2)
 
     print(f"\n[Phase 1] Starting static source code deep analysis -> {project_result_dir}\n")
 

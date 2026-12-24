@@ -1,6 +1,6 @@
 import os, glob, json, subprocess
 from config import (
-    BASE_DIR, SANDBOX_BASE, VERIFIED_REPORT_DIR, FP_REPORT_DIR,
+    BASE_DIR, TARGET_DIR, SANDBOX_BASE, VERIFIED_REPORT_DIR, FP_REPORT_DIR,
     VERIFIED_DATASET, TP_RAW_DATASET, FP_DATASET, PROCESSED_LOG,
     VERDICT_VULN_TAG, VERDICT_SAFE_TAG, VULN_KEYWORDS, SAFE_KEYWORDS, ask_ollama
 )
@@ -26,8 +26,14 @@ CRASH_SIGNATURES = (
 EXEC_ERROR_SIGNATURES = (
     "command not found",
     "No such file or directory",
+    "file not found",
+    "fatal error:",
+    "undefined reference",
+    "linker command failed",
     "SyntaxError:",
     "IndentationError:",
+    "ModuleNotFoundError:",
+    "ImportError:",
     "Permission denied",
 )
 
@@ -85,15 +91,88 @@ def _detect_code_fence_lang(filename):
         ".sh": "bash",
     }.get(ext, "")
 
-def _build_manual_verification_section(case_name, test_filename, test_code, build_cmd, run_cmd, work_dir):
+def _resolve_project_path(target_result_dir=None, case_name=""):
+    """Resolves the original target project directory under raw_reports/ for mounting into the sandbox."""
+    if target_result_dir:
+        meta_file = os.path.join(target_result_dir, "audit_meta.json")
+        if os.path.exists(meta_file):
+            try:
+                p = json.load(open(meta_file, "r", encoding="utf-8")).get("project_path", "")
+                if p and os.path.isdir(p):
+                    return p
+            except Exception:
+                pass
+
+    rel_candidate = case_name.replace("__", os.sep) if case_name else ""
+    if os.path.isdir(TARGET_DIR):
+        for entry in sorted(os.listdir(TARGET_DIR)):
+            cand_dir = os.path.join(TARGET_DIR, entry)
+            if not os.path.isdir(cand_dir):
+                continue
+            if rel_candidate and os.path.exists(os.path.join(cand_dir, rel_candidate)):
+                return cand_dir
+            if target_result_dir and os.path.basename(target_result_dir).startswith(entry + "_"):
+                return cand_dir
+    return ""
+
+def _collect_include_flags(project_path, case_name=""):
+    """Builds -I/src/... flags for the target file's directory and project header directories."""
+    if not project_path or not os.path.isdir(project_path):
+        return ""
+    inc_dirs = []
+    seen = set()
+
+    def _add(rel_dir):
+        norm = rel_dir.replace("\\", "/").strip("/")
+        path_in_container = f"/src/{norm}" if norm else "/src"
+        if path_in_container not in seen:
+            seen.add(path_in_container)
+            inc_dirs.append(path_in_container)
+
+    # 1) Target file's own directory first (e.g., src/cleanup)
+    if case_name:
+        rel_dir = os.path.dirname(case_name.replace("__", "/"))
+        if rel_dir and os.path.isdir(os.path.join(project_path, rel_dir)):
+            _add(rel_dir)
+
+    # 2) Common top-level include dirs + project root
+    for common in ("include", "inc", "src/include", "src/util", "src/global", "src"):
+        if os.path.isdir(os.path.join(project_path, common)):
+            _add(common)
+    _add("")
+
+    # 3) Any additional directories containing .h/.hpp headers (capped to avoid huge CLI)
+    for root, dirs, files in os.walk(project_path):
+        dirs[:] = [d for d in sorted(dirs) if d not in (".git", "build", "dist", "node_modules")]
+        if any(f.endswith((".h", ".hpp")) for f in files):
+            _add(os.path.relpath(root, project_path))
+        if len(inc_dirs) >= 20:
+            break
+
+    return " ".join(f"-I{d}" for d in inc_dirs)
+
+def _append_include_flags(build_cmd, include_flags):
+    """Appends project -I/src/... include flags to C/C++ compiler commands if not already present."""
+    if not build_cmd or not include_flags:
+        return build_cmd
+    if "-I/src" in build_cmd:
+        return build_cmd
+    if any(cc in build_cmd for cc in ("clang", "gcc", "g++", "cc ")):
+        return f"{build_cmd} {include_flags}"
+    return build_cmd
+
+def _build_manual_verification_section(case_name, test_filename, test_code, build_cmd, run_cmd, work_dir, project_path=""):
     """Generates a Stage 3 manual verification guide containing the exact test code and reproduction commands."""
     lang = _detect_code_fence_lang(test_filename)
-    combined_cmd = f"{build_cmd} && {run_cmd}" if build_cmd else run_cmd
-    local_steps = f"{build_cmd}\n{run_cmd}" if build_cmd else run_cmd
+    include_flags = _collect_include_flags(project_path, case_name)
+    effective_build = _append_include_flags(build_cmd, include_flags)
+    combined_cmd = f"{effective_build} && {run_cmd}" if effective_build else run_cmd
+    src_mount = f' -v "{project_path}:/src:ro"' if project_path else ""
+    src_note = f"\n- **Original Source Mounted (Read-Only)**: `{project_path}` -> `/src`" if project_path else ""
 
     return f"""- **Test File**: `{test_filename}`
-- **Sandbox Directory**: `{work_dir}`
-- **Build Command**: `{build_cmd or "(none - interpreted script)"}`
+- **Sandbox Directory**: `{work_dir}`{src_note}
+- **Build Command**: `{effective_build or "(none - interpreted script)"}`
 - **Run Command**: `{run_cmd}`
 
 #### (1) Verification Test Code (`{test_filename}`)
@@ -103,18 +182,13 @@ def _build_manual_verification_section(case_name, test_filename, test_code, buil
 
 #### (2) Reproduce in Isolated Docker Container (`sec-qa-base` — macOS / Linux / WSL2)
 ```bash
-docker run --rm --network none -v "{work_dir}:/work" -w /work {BASE_IMAGE_NAME} /bin/sh -c '{combined_cmd}'
+docker run --rm --network none -v "{work_dir}:/work"{src_mount} -w /work {BASE_IMAGE_NAME} /bin/sh -c '{combined_cmd}'
 ```
 
-#### (3) Reproduce Locally (macOS / Linux)
-```bash
-cd "{work_dir}"
-{local_steps}
-```
-
-#### (4) Stage 3 Human Verification Criteria
+#### (3) Stage 3 Human Verification Criteria
 - **Confirmed True Positive (`TP`)**: The test accurately reflects the actual target source code (without omitting existing bounds/auth/null checks), reproduces a genuine sanitizer/runtime defect, and applying the proposed patch eliminates the failure.
-- **Confirmed False Positive (`FP`)**: The test relies on unreachable preconditions, omits existing guards from the real codebase, or triggers a synthetic bug introduced only in the mock test code."""
+- **Confirmed False Positive (`FP`)**: The test relies on unreachable preconditions, omits existing guards from the real codebase, or triggers a synthetic bug introduced only in the mock test code.
+- **Verification Error (`ERROR`)**: The test failed to build/link due to missing project dependencies or environment setup rather than proving the code is safe."""
 
 def ensure_base_image(image_name=BASE_IMAGE_NAME, base_dir=BASE_IMAGE_DIR):
     """Automatically builds the local base image from base_image/Dockerfile if missing."""
@@ -179,11 +253,27 @@ def run_docker_qa_pipeline(target_result_dir):
 
         work_dir = os.path.join(SANDBOX_BASE, case_name)
         os.makedirs(work_dir, exist_ok=True)
+        project_path = _resolve_project_path(target_result_dir, case_name)
+        include_flags = _collect_include_flags(project_path, case_name)
+        rel_target_file = case_name.replace("__", "/")
         print(f"[{idx}/{len(candidates)}] Running isolated verification: {case_name}")
 
-        gen_prompt = f"""Based on the following security analysis report, write minimal test code, build/run commands, and secure patch code
+        src_ctx_note = (
+            f"1. The original project source tree is mounted read-only at `/src` (target file: `/src/{rel_target_file}`). "
+            f"Include flags `{include_flags}` are automatically added for C/C++ builds.\n"
+            "2. You may `#include` headers from `/src` if needed, or inline the minimal target function/struct logic if linking external object files is unnecessary."
+            if project_path else
+            "1. The isolated Docker container ONLY contains your single test file (`test_filename`).\n"
+            "2. Inline only the minimal vulnerable function/struct logic using standard library headers (`<stdio.h>`, `<stdlib.h>`, `<string.h>`, etc.)."
+        )
+
+        gen_prompt = f"""Based on the following security analysis report, write a minimal test program, build/run commands, and secure patch code
 to reproduce and verify the defect (boundary error, memory leak, unhandled exception, etc.) using AddressSanitizer or a unit test.
-Always separate the build (compile) step and run step; for Python/scripts that require no build, set build_cmd to an empty string ("").
+
+[Mandatory Rules]
+{src_ctx_note}
+3. Always separate the build (compile) step (`build_cmd`) and execution step (`run_cmd`). For compiled languages (C/C++/Rust), `build_cmd` MUST NOT be empty. For Python/scripts that require no build, set `build_cmd` to an empty string ("").
+
 Respond strictly in the following JSON format only:
 {{
   "test_filename": "test_vuln.c",
@@ -209,22 +299,24 @@ Respond strictly in the following JSON format only:
                 raise ValueError(f"Invalid filename: {spec['test_filename']}")
             build_cmd = (spec.get("build_cmd") or "").strip()
             run_cmd = spec["run_cmd"].strip()
+            ext = os.path.splitext(safe_test_filename)[1].lower()
+            if not build_cmd:
+                if ext == ".c":
+                    build_cmd = f"clang -fsanitize=address,undefined -g {safe_test_filename} -o test_bin"
+                    run_cmd = "./test_bin"
+                elif ext in (".cpp", ".cc", ".cxx"):
+                    build_cmd = f"clang++ -fsanitize=address,undefined -g {safe_test_filename} -o test_bin"
+                    run_cmd = "./test_bin"
+                elif ext == ".rs":
+                    build_cmd = f"rustc {safe_test_filename} -o test_bin"
+                    run_cmd = "./test_bin"
         except Exception as e:
             print(f"  -> [Skipped] Failed to generate test spec: {e}")
             processed[case_name] = "spec_error"
             _save_processed(processed)
             continue
 
-        dockerfile_lines = [
-            "FROM sec-qa-base",
-            "WORKDIR /app",
-            f"COPY {safe_test_filename} /app/",
-        ]
-        if build_cmd:
-            dockerfile_lines.append(f"RUN {build_cmd}")
-
-        with open(os.path.join(work_dir, "Dockerfile"), "w", encoding="utf-8") as df:
-            df.write("\n".join(dockerfile_lines) + "\n")
+        effective_build_cmd = _append_include_flags(build_cmd, include_flags)
 
         with open(os.path.join(work_dir, safe_test_filename), "w", encoding="utf-8") as tf:
             tf.write(spec["test_code"])
@@ -232,26 +324,35 @@ Respond strictly in the following JSON format only:
         with open(os.path.join(work_dir, "qa_meta.json"), "w", encoding="utf-8") as mf:
             json.dump({
                 "test_filename": safe_test_filename,
-                "build_cmd": build_cmd,
+                "build_cmd": effective_build_cmd,
                 "run_cmd": run_cmd,
+                "project_path": project_path,
             }, mf, ensure_ascii=False, indent=2)
 
-        image_tag = f"qa-verify-{idx}"
+        docker_base_cmd = [
+            "docker", "run", "--rm", "--network", "none", "--memory=2g", "--cpus=1",
+            "-v", f"{work_dir}:/work",
+        ]
+        if project_path:
+            docker_base_cmd += ["-v", f"{project_path}:/src:ro"]
+        docker_base_cmd += ["-w", "/work", BASE_IMAGE_NAME, "/bin/sh", "-c"]
+
         try:
-            # Step 1: Isolated compile/build (build failures are not counted as TP to prevent false positives)
-            subprocess.run(
-                ["docker", "build", "--network=none", "-t", image_tag, work_dir],
-                check=True, capture_output=True, text=True, timeout=60
-            )
-            # Step 2: Isolated execution of test binary/script
+            # Step 1: Isolated compile/build with original project headers mounted read-only at /src
+            if effective_build_cmd:
+                subprocess.run(
+                    docker_base_cmd + [effective_build_cmd],
+                    check=True, capture_output=True, text=True, timeout=60
+                )
+            # Step 2: Isolated execution of compiled binary/script
             proc = subprocess.run(
-                ["docker", "run", "--rm", "--network", "none", "--memory=2g", "--cpus=1", image_tag, "/bin/sh", "-c", run_cmd],
+                docker_base_cmd + [run_cmd],
                 capture_output=True, text=True, timeout=30
             )
 
             combined_out = (proc.stdout + "\n" + proc.stderr).strip()
             manual_guide = _build_manual_verification_section(
-                case_name, safe_test_filename, spec["test_code"], build_cmd, run_cmd, work_dir
+                case_name, safe_test_filename, spec["test_code"], effective_build_cmd, run_cmd, work_dir, project_path=project_path
             )
 
             if is_confirmed_crash(proc.returncode, combined_out):
@@ -353,7 +454,6 @@ Executing the verification test inside the isolated Docker environment did not r
             processed[case_name] = "runtime_error"
         finally:
             _save_processed(processed)
-            subprocess.run(["docker", "rmi", "-f", image_tag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     print(f"\n[Phase 2 Complete]")
     print(f" - Stage 2 Confirmed True Positives: {confirmed_count}")
