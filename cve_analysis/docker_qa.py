@@ -229,6 +229,13 @@ Respond strictly in the following JSON format only:
         with open(os.path.join(work_dir, safe_test_filename), "w", encoding="utf-8") as tf:
             tf.write(spec["test_code"])
 
+        with open(os.path.join(work_dir, "qa_meta.json"), "w", encoding="utf-8") as mf:
+            json.dump({
+                "test_filename": safe_test_filename,
+                "build_cmd": build_cmd,
+                "run_cmd": run_cmd,
+            }, mf, ensure_ascii=False, indent=2)
+
         image_tag = f"qa-verify-{idx}"
         try:
             # Step 1: Isolated compile/build (build failures are not counted as TP to prevent false positives)

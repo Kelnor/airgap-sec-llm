@@ -54,21 +54,35 @@ def _inspect_sandbox_case(case_name):
 
     test_filename = None
     build_cmd = ""
+    run_cmd = ""
+
+    # 1) Prefer qa_meta.json if saved by docker_qa.py
+    meta_path = os.path.join(work_dir, "qa_meta.json")
+    if os.path.exists(meta_path):
+        try:
+            meta = json.load(open(meta_path, "r", encoding="utf-8"))
+            test_filename = meta.get("test_filename") or None
+            build_cmd = (meta.get("build_cmd") or "").strip()
+            run_cmd = (meta.get("run_cmd") or "").strip()
+        except Exception:
+            pass
+
+    # 2) Fallback: parse Dockerfile
     dockerfile_path = os.path.join(work_dir, "Dockerfile")
-    if os.path.exists(dockerfile_path):
+    if (not test_filename or not build_cmd) and os.path.exists(dockerfile_path):
         with open(dockerfile_path, "r", encoding="utf-8", errors="replace") as df:
             for line in df:
                 line = line.strip()
-                if line.startswith("COPY ") and "/app/" in line:
+                if not test_filename and line.startswith("COPY ") and "/app/" in line:
                     parts = line.split()
                     if len(parts) >= 2:
                         test_filename = os.path.basename(parts[1])
-                elif line.startswith("RUN "):
+                elif not build_cmd and line.startswith("RUN "):
                     build_cmd = line[4:].strip()
 
     if not test_filename:
         for entry in sorted(os.listdir(work_dir)):
-            if entry != "Dockerfile" and os.path.isfile(os.path.join(work_dir, entry)):
+            if entry not in ("Dockerfile", "qa_meta.json") and os.path.isfile(os.path.join(work_dir, entry)):
                 test_filename = entry
                 break
 
@@ -79,27 +93,34 @@ def _inspect_sandbox_case(case_name):
             with open(test_path, "r", encoding="utf-8", errors="replace") as tf:
                 test_code = tf.read()
 
-    # Infer a sensible run command from build_cmd or file extension
-    run_cmd = ""
-    out_m = re.search(r"-o\s+(\S+)", build_cmd)
-    if out_m:
-        bin_name = os.path.basename(out_m.group(1))
-        run_cmd = f"./{bin_name}"
-    elif test_filename:
+    # 3) Infer build_cmd / run_cmd if missing (e.g. legacy runs where Dockerfile had no RUN line)
+    if test_filename:
         ext = os.path.splitext(test_filename)[1].lower()
-        if ext == ".py":
-            run_cmd = f"python3 {test_filename}"
-        elif ext == ".sh":
-            run_cmd = f"bash {test_filename}"
-        elif ext in (".js", ".mjs"):
-            run_cmd = f"node {test_filename}"
-        else:
-            run_cmd = "./test_bin"
+        if not build_cmd and not any(c in run_cmd for c in ("clang", "gcc", "g++", "rustc")):
+            if ext == ".c":
+                build_cmd = f"clang -fsanitize=address,undefined -g {test_filename} -o test_bin"
+            elif ext in (".cpp", ".cc", ".cxx"):
+                build_cmd = f"clang++ -fsanitize=address,undefined -g {test_filename} -o test_bin"
+            elif ext == ".rs":
+                build_cmd = f"rustc {test_filename} -o test_bin"
+
+        if not run_cmd:
+            out_m = re.search(r"-o\s+(\S+)", build_cmd)
+            if out_m:
+                run_cmd = f"./{os.path.basename(out_m.group(1))}"
+            elif ext == ".py":
+                run_cmd = f"python3 {test_filename}"
+            elif ext == ".sh":
+                run_cmd = f"bash {test_filename}"
+            elif ext in (".js", ".mjs"):
+                run_cmd = f"node {test_filename}"
+            else:
+                run_cmd = "./test_bin"
 
     return test_filename, test_code, build_cmd, run_cmd, work_dir
 
 
-def backfill_verified_reports():
+def backfill_verified_reports(force=False):
     """Injects Stage 3 verification code into already-generated *_VERIFIED.md files from sandbox_runs/."""
     md_files = sorted(glob.glob(os.path.join(VERIFIED_REPORT_DIR, "*_VERIFIED.md")))
     if not md_files:
@@ -114,7 +135,8 @@ def backfill_verified_reports():
         with open(md_path, "r", encoding="utf-8", errors="replace") as f:
             content = f.read()
 
-        if "## 2. Manual Human Verification Guide & Test Code" in content:
+        has_section = "## Manual Human Verification Guide & Test Code (Stage 3)" in content or "## 2. Manual Human Verification Guide & Test Code" in content
+        if has_section and not force:
             skipped += 1
             continue
 
@@ -128,14 +150,22 @@ def backfill_verified_reports():
         manual_guide = _build_manual_verification_section(
             case_name, test_filename, test_code, build_cmd, run_cmd, work_dir
         )
-        section = f"\n## Manual Human Verification Guide & Test Code (Stage 3)\n{manual_guide}\n"
+        section = f"## Manual Human Verification Guide & Test Code (Stage 3)\n{manual_guide}\n"
 
-        # Insert right before Docker Sandbox Reproduction Log if present, otherwise append
-        marker = "## 2. Docker Sandbox Reproduction Log"
-        if marker in content:
-            new_content = content.replace(marker, section.lstrip("\n") + "\n" + marker, 1)
+        if has_section:
+            new_content = re.sub(
+                r"##\s*(?:2\.\s*)?Manual Human Verification Guide & Test Code \(Stage 3\)\s*\n.*?(?=\n##\s*(?:2|3)\.\s*Docker Sandbox Reproduction Log|\Z)",
+                lambda _: section.rstrip("\n"),
+                content,
+                count=1,
+                flags=re.DOTALL,
+            )
         else:
-            new_content = content.rstrip() + "\n\n" + section.lstrip("\n")
+            marker = "## 2. Docker Sandbox Reproduction Log"
+            if marker in content:
+                new_content = content.replace(marker, section + "\n" + marker, 1)
+            else:
+                new_content = content.rstrip() + "\n\n" + section
 
         with open(md_path, "w", encoding="utf-8") as f:
             f.write(new_content)
@@ -372,10 +402,15 @@ if __name__ == "__main__":
         choices=["backfill", "export", "apply"],
         help="backfill: inject sandbox test code into existing *_VERIFIED.md | export: create CSV | apply: apply human verdicts & rebuild dataset"
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing Stage 3 verification section during backfill"
+    )
     args = parser.parse_args()
 
     if args.action == "backfill":
-        backfill_verified_reports()
+        backfill_verified_reports(force=args.force)
     elif args.action == "export":
         export_review_csv()
     else:
