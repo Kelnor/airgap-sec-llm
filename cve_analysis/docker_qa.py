@@ -1,6 +1,7 @@
 import os, glob, json, subprocess
 from config import (
-    BASE_DIR, SANDBOX_BASE, VERIFIED_REPORT_DIR, VERIFIED_DATASET, PROCESSED_LOG,
+    BASE_DIR, SANDBOX_BASE, VERIFIED_REPORT_DIR, FP_REPORT_DIR,
+    VERIFIED_DATASET, TP_RAW_DATASET, FP_DATASET, PROCESSED_LOG,
     VERDICT_VULN_TAG, VERDICT_SAFE_TAG, VULN_KEYWORDS, SAFE_KEYWORDS, ask_ollama
 )
 
@@ -64,6 +65,56 @@ def is_confirmed_crash(returncode, combined_out):
     if returncode < 0 or returncode >= 128:
         return True
     return False
+
+def _detect_code_fence_lang(filename):
+    ext = os.path.splitext(filename or "")[1].lower()
+    return {
+        ".c": "c",
+        ".h": "c",
+        ".cpp": "cpp",
+        ".cc": "cpp",
+        ".cxx": "cpp",
+        ".py": "python",
+        ".rs": "rust",
+        ".go": "go",
+        ".java": "java",
+        ".js": "javascript",
+        ".ts": "typescript",
+        ".php": "php",
+        ".rb": "ruby",
+        ".sh": "bash",
+    }.get(ext, "")
+
+def _build_manual_verification_section(case_name, test_filename, test_code, build_cmd, run_cmd, work_dir):
+    """Generates a Stage 3 manual verification guide containing the exact test code and reproduction commands."""
+    lang = _detect_code_fence_lang(test_filename)
+    combined_cmd = f"{build_cmd} && {run_cmd}" if build_cmd else run_cmd
+    local_steps = f"{build_cmd}\n{run_cmd}" if build_cmd else run_cmd
+
+    return f"""- **Test File**: `{test_filename}`
+- **Sandbox Directory**: `{work_dir}`
+- **Build Command**: `{build_cmd or "(none - interpreted script)"}`
+- **Run Command**: `{run_cmd}`
+
+#### (1) Verification Test Code (`{test_filename}`)
+```{lang}
+{test_code.strip()}
+```
+
+#### (2) Reproduce in Isolated Docker Container (`sec-qa-base` — macOS / Linux / WSL2)
+```bash
+docker run --rm --network none -v "{work_dir}:/work" -w /work {BASE_IMAGE_NAME} /bin/sh -c '{combined_cmd}'
+```
+
+#### (3) Reproduce Locally (macOS / Linux)
+```bash
+cd "{work_dir}"
+{local_steps}
+```
+
+#### (4) Stage 3 Human Verification Criteria
+- **Confirmed True Positive (`TP`)**: The test accurately reflects the actual target source code (without omitting existing bounds/auth/null checks), reproduces a genuine sanitizer/runtime defect, and applying the proposed patch eliminates the failure.
+- **Confirmed False Positive (`FP`)**: The test relies on unreachable preconditions, omits existing guards from the real codebase, or triggers a synthetic bug introduced only in the mock test code."""
 
 def ensure_base_image(image_name=BASE_IMAGE_NAME, base_dir=BASE_IMAGE_DIR):
     """Automatically builds the local base image from base_image/Dockerfile if missing."""
@@ -192,45 +243,95 @@ Respond strictly in the following JSON format only:
             )
 
             combined_out = (proc.stdout + "\n" + proc.stderr).strip()
+            manual_guide = _build_manual_verification_section(
+                case_name, safe_test_filename, spec["test_code"], build_cmd, run_cmd, work_dir
+            )
+
             if is_confirmed_crash(proc.returncode, combined_out):
                 confirmed_count += 1
                 print(f"  -> [True Positive Confirmed!] Flaw reproduced (exit={proc.returncode}). Saving to verified report and training dataset.")
 
-                final_report = f"""# [Verified] In-Depth Vulnerability Analysis & Patch Report: `{case_name}`
+                final_report = f"""# [Verified TP] In-Depth Vulnerability Analysis & Patch Report: `{case_name}`
+
+- **Final Verdict**: `[VERDICT: VULNERABLE]` (Stage 2 Docker Sandbox TP — Pending Stage 3 Human Review)
+- **Exit Code**: `{proc.returncode}`
 
 ## 1. Root Cause
 {spec['root_cause_summary']}
 
-## 2. Docker Sandbox Reproduction Log
+## 2. Manual Human Verification Guide & Test Code (Stage 3)
+{manual_guide}
+
+## 3. Docker Sandbox Reproduction Log
 ```text
 {combined_out[:2000]}
 ```
 
-## 3. Secure Coding Patch Code
+## 4. Secure Coding Patch Code
 ```
 {spec['secure_patch']}
 ```
 
 ---
-## 4. Original Stage 1 Analysis
+## 5. Original Stage 1 Analysis
 {report_text}
 """
                 with open(verified_md_path, "w", encoding="utf-8") as vf:
                     vf.write(final_report)
 
                 train_record = {
+                    "case_name": case_name,
+                    "label": "TP",
                     "messages": [
                         {"role": "system", "content": "You are a security researcher who analyzes root causes of code security flaws and provides secure coding patches."},
                         {"role": "user", "content": f"Explain the root cause, trigger mechanism, and remediation patch for the security flaw in the following code.\n\n{report_text[:3000]}"},
-                        {"role": "assistant", "content": f"### Root Cause\n{spec['root_cause_summary']}\n\n### Verification Log Summary\n{combined_out[:800]}\n\n### Secure Coding Patch\n```\n{spec['secure_patch']}\n```"}
+                        {"role": "assistant", "content": f"[VERDICT: VULNERABLE]\n\n### Root Cause\n{spec['root_cause_summary']}\n\n### Verification Log Summary\n{combined_out[:800]}\n\n### Secure Coding Patch\n```\n{spec['secure_patch']}\n```"}
                     ]
                 }
-                with open(VERIFIED_DATASET, "a", encoding="utf-8") as jf:
+                with open(TP_RAW_DATASET, "a", encoding="utf-8") as jf:
                     jf.write(json.dumps(train_record, ensure_ascii=False) + "\n")
+                with open(VERIFIED_DATASET, "a", encoding="utf-8") as jf:
+                    jf.write(json.dumps({"messages": train_record["messages"]}, ensure_ascii=False) + "\n")
 
                 processed[case_name] = "verified"
             else:
                 print(f"  -> [False Positive Excluded] Flaw was not reproduced in sandbox test (exit={proc.returncode}).")
+                fp_md_path = os.path.join(FP_REPORT_DIR, f"{case_name}_FP.md")
+                fp_report = f"""# [False Positive Dismissed] Vulnerability Sandbox Verification Report: `{case_name}`
+
+- **Final Verdict**: `[VERDICT: SAFE]` (Dismissed as FP in Docker Sandbox)
+- **Exit Code**: `{proc.returncode}`
+
+## 1. Reason for Dismissal
+Executing the verification test inside the isolated Docker environment did not reproduce a sanitizer hit, crash, or explicit vulnerability confirmation.
+
+## 2. Manual Human Verification Guide & Test Code (Stage 3)
+{manual_guide}
+
+## 3. Docker Sandbox Verification Log
+```text
+{combined_out[:2000]}
+```
+
+---
+## 4. Original Stage 1 Analysis
+{report_text}
+"""
+                with open(fp_md_path, "w", encoding="utf-8") as fpf:
+                    fpf.write(fp_report)
+
+                fp_record = {
+                    "case_name": case_name,
+                    "label": "FP_CORRECTION",
+                    "messages": [
+                        {"role": "system", "content": "You are a strict and objective security vulnerability researcher. Report [VERDICT: VULNERABLE] only when a reproducible security flaw exists; otherwise output [VERDICT: SAFE]."},
+                        {"role": "user", "content": f"Review the following source code security analysis and determine whether a real vulnerability exists.\n\n{report_text[:3000]}"},
+                        {"role": "assistant", "content": f"[VERDICT: SAFE]\n\nIsolated Docker verification did not reproduce the suspected defect. This finding is dismissed as a false positive.\n\n### Verification Log Summary\n{combined_out[:500]}"}
+                    ]
+                }
+                with open(FP_DATASET, "a", encoding="utf-8") as jf:
+                    jf.write(json.dumps(fp_record, ensure_ascii=False) + "\n")
+
                 processed[case_name] = "false_positive"
 
         except subprocess.CalledProcessError as e:
@@ -247,7 +348,11 @@ Respond strictly in the following JSON format only:
             _save_processed(processed)
             subprocess.run(["docker", "rmi", "-f", image_tag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    print(f"\n[Full Pipeline Complete]")
-    print(f" - Final Confirmed True Positives: {confirmed_count}")
-    print(f" - Verified Reports Directory    : {VERIFIED_REPORT_DIR}")
-    print(f" - Curated Fine-Tuning Dataset   : {VERIFIED_DATASET}")
+    print(f"\n[Phase 2 Complete]")
+    print(f" - Stage 2 Confirmed True Positives: {confirmed_count}")
+    print(f" - Verified Reports Directory      : {VERIFIED_REPORT_DIR}")
+    print(f" - False Positive Reports Directory: {FP_REPORT_DIR}")
+    print(f" - Training Dataset                : {VERIFIED_DATASET}")
+    print(f"\n[*] Next steps (Stage 3 Human Verification):")
+    print(f"    1. Review the test code inside {VERIFIED_REPORT_DIR}/*_VERIFIED.md")
+    print(f"    2. Run `python3 human_review.py export` -> fill in `human_review_sheet.csv` -> run `python3 human_review.py apply`")

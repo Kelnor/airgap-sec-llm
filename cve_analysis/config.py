@@ -12,10 +12,16 @@ TARGET_DIR = os.path.join(BASE_DIR, "raw_reports")
 RESULT_DIR = os.path.join(BASE_DIR, "results")
 SANDBOX_BASE = os.path.join(BASE_DIR, "sandbox_runs")
 VERIFIED_REPORT_DIR = os.path.join(BASE_DIR, "verified_reports")
-VERIFIED_DATASET = os.path.join(BASE_DIR, "dataset/verified_cve_train.jsonl")
+FP_REPORT_DIR = os.path.join(BASE_DIR, "false_positive_reports")
+DATASET_DIR = os.path.join(BASE_DIR, "dataset")
+TP_RAW_DATASET = os.path.join(DATASET_DIR, "tp_cve_samples.jsonl")
+FP_DATASET = os.path.join(DATASET_DIR, "fp_cve_corrections.jsonl")
+HUMAN_DATASET = os.path.join(DATASET_DIR, "human_verified_cve.jsonl")
+HUMAN_REVIEW_CSV = os.path.join(BASE_DIR, "human_review_sheet.csv")
+VERIFIED_DATASET = os.path.join(DATASET_DIR, "verified_cve_train.jsonl")
 PROCESSED_LOG = os.path.join(SANDBOX_BASE, "processed_cases.json")
 
-for d in [TARGET_DIR, RESULT_DIR, SANDBOX_BASE, VERIFIED_REPORT_DIR, os.path.dirname(VERIFIED_DATASET)]:
+for d in [TARGET_DIR, RESULT_DIR, SANDBOX_BASE, VERIFIED_REPORT_DIR, FP_REPORT_DIR, DATASET_DIR]:
     os.makedirs(d, exist_ok=True)
 
 # Exclude standalone header (.h) files since missing implementations often cause false positives
