@@ -41,11 +41,16 @@ OLLAMA_URL = "http://localhost:11434/api/chat"
 DEFAULT_MODEL = "whiterabbit-cve"
 OLLAMA_TIMEOUT = 180
 
-def ask_ollama(prompt, model=DEFAULT_MODEL, response_format=None, timeout=OLLAMA_TIMEOUT, retries=2):
+def ask_ollama(prompt, model=DEFAULT_MODEL, response_format=None, timeout=OLLAMA_TIMEOUT, retries=2, system=None):
+    messages = []
+    if system:
+        messages.append({"role": "system", "content": system})
+    messages.append({"role": "user", "content": prompt})
     body = {
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "stream": False
+        "messages": messages,
+        "stream": False,
+        "options": {"num_predict": 2048}
     }
     if response_format:
         body["format"] = response_format
@@ -58,6 +63,15 @@ def ask_ollama(prompt, model=DEFAULT_MODEL, response_format=None, timeout=OLLAMA
         try:
             with urllib.request.urlopen(req, timeout=timeout) as res:
                 return json.loads(res.read().decode("utf-8"))["message"]["content"]
+        except urllib.error.HTTPError as e:
+            err_body = ""
+            try:
+                err_body = e.read().decode("utf-8", errors="replace").strip()
+            except Exception:
+                pass
+            last_err = f"{e} | {err_body}" if err_body else e
+            if attempt < retries:
+                time.sleep(2 * (attempt + 1))
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
             last_err = e
             if attempt < retries:

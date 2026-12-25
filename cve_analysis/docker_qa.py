@@ -7,6 +7,14 @@ from config import (
 
 BASE_IMAGE_NAME = "sec-qa-base"
 BASE_IMAGE_DIR = os.path.join(BASE_DIR, "base_image")
+MAX_REPAIR_ATTEMPTS = 3
+
+QA_CODE_SYSTEM_PROMPT = (
+    "You are an expert security QA engineer writing minimal, compilable vulnerability verification harnesses "
+    "for an isolated Linux Docker container (`sec-qa-base` with clang, gcc, AddressSanitizer, Python3, Rust). "
+    "Never put prose explanations inside code blocks. Always include all required standard library headers "
+    "and ensure the test compiles cleanly with zero missing headers or nonexistent .o files."
+)
 
 CRASH_SIGNATURES = (
     "ERROR: AddressSanitizer:",
@@ -128,6 +136,20 @@ def _resolve_project_path(target_result_dir=None, case_name=""):
                 return cand_dir
     return ""
 
+def _load_target_source_snippet(project_path, case_name, max_chars=4500):
+    """Loads the actual target source file from raw_reports/ so the LLM uses real logic instead of guessing headers."""
+    if not project_path or not case_name:
+        return ""
+    rel_path = case_name.replace("__", os.sep)
+    full_path = os.path.join(project_path, rel_path)
+    if not os.path.isfile(full_path):
+        return ""
+    try:
+        with open(full_path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read(max_chars).strip()
+    except OSError:
+        return ""
+
 def _collect_include_flags(project_path, case_name="", test_code=""):
     """Builds concise -I/project/... flags for the target file's directory, common include dirs, and headers referenced in test_code."""
     if not project_path or not os.path.isdir(project_path):
@@ -177,6 +199,135 @@ def _append_include_flags(build_cmd, include_flags):
     if any(cc in build_cmd for cc in ("clang", "gcc", "g++", "cc ")):
         return f"{build_cmd} {include_flags}"
     return build_cmd
+
+def _sanitize_build_and_run_cmds(safe_test_filename, build_cmd, run_cmd):
+    """Normalizes build/run commands, stripping nonexistent .o files and enforcing compilation for compiled languages."""
+    ext = os.path.splitext(safe_test_filename)[1].lower()
+    build_cmd = (build_cmd or "").strip().strip("`")
+    run_cmd = (run_cmd or "").strip().strip("`")
+
+    # Reject or strip references to nonexistent prebuilt .o object files or wrong /project/test_vuln.c paths
+    if build_cmd:
+        tokens = [t for t in build_cmd.split() if not t.endswith(".o")]
+        tokens = [safe_test_filename if t == f"/project/{safe_test_filename}" else t for t in tokens]
+        build_cmd = " ".join(tokens)
+
+    if ext == ".c":
+        if not build_cmd or safe_test_filename not in build_cmd:
+            build_cmd = f"clang -fsanitize=address,undefined -g {safe_test_filename} -o test_bin"
+        if not run_cmd or any(pat in run_cmd for pat in FAKE_RUN_CMD_PATTERNS):
+            out_m = re.search(r"-o\s+(\S+)", build_cmd)
+            run_cmd = f"./{os.path.basename(out_m.group(1))}" if out_m else "./test_bin"
+    elif ext in (".cpp", ".cc", ".cxx"):
+        if not build_cmd or safe_test_filename not in build_cmd:
+            build_cmd = f"clang++ -fsanitize=address,undefined -g {safe_test_filename} -o test_bin"
+        if not run_cmd or any(pat in run_cmd for pat in FAKE_RUN_CMD_PATTERNS):
+            out_m = re.search(r"-o\s+(\S+)", build_cmd)
+            run_cmd = f"./{os.path.basename(out_m.group(1))}" if out_m else "./test_bin"
+    elif ext == ".rs":
+        if not build_cmd or safe_test_filename not in build_cmd:
+            build_cmd = f"rustc {safe_test_filename} -o test_bin"
+        if not run_cmd or any(pat in run_cmd for pat in FAKE_RUN_CMD_PATTERNS):
+            run_cmd = "./test_bin"
+    elif ext == ".py":
+        build_cmd = ""
+        if not run_cmd or any(pat in run_cmd for pat in FAKE_RUN_CMD_PATTERNS):
+            run_cmd = f"python3 {safe_test_filename}"
+    elif not run_cmd:
+        run_cmd = f"./{safe_test_filename}"
+
+    if any(pat in run_cmd for pat in FAKE_RUN_CMD_PATTERNS):
+        raise ValueError(f"Rejected suspicious run_cmd containing fake output: {run_cmd}")
+
+    return build_cmd, run_cmd
+
+def _extract_code_block(text):
+    """Extracts code from a markdown code fence, stripping fences cleanly even if closing backticks are omitted."""
+    if not text:
+        return ""
+    m = re.search(r"```(?:[a-zA-Z0-9_+-]+)?\s*\n(.*?)```", text, re.DOTALL)
+    if m:
+        return m.group(1).strip() + "\n"
+    cleaned = re.sub(r"^\s*```[a-zA-Z0-9_+-]*\s*\n?", "", text.strip())
+    cleaned = re.sub(r"\n?\s*```\s*$", "", cleaned)
+    return cleaned.strip() + "\n"
+
+def _parse_cve_qa_spec(raw_resp, default_ext=".c"):
+    """Parses section-delimited responses (more reliable than JSON for 7B models embedding C/C++ code)."""
+    sections = {}
+    pattern = re.compile(
+        r"===\s*(TEST_FILENAME|BUILD_CMD|RUN_CMD|ROOT_CAUSE|SECURE_PATCH|TEST_CODE)\s*===",
+        re.IGNORECASE
+    )
+    matches = list(pattern.finditer(raw_resp or ""))
+    for i, m in enumerate(matches):
+        key = m.group(1).upper()
+        start = m.end()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(raw_resp)
+        sections[key] = raw_resp[start:end].strip()
+
+    test_code = _extract_code_block(sections.get("TEST_CODE", ""))
+    if not test_code.strip():
+        m_any = re.search(r"```(?:c|cpp|python3?|py|rust|sh)?\s*\n(.*?)```", raw_resp or "", re.DOTALL | re.IGNORECASE)
+        if m_any:
+            test_code = m_any.group(1).strip() + "\n"
+    if not test_code.strip():
+        raise ValueError("Could not find an executable TEST_CODE block in the response.")
+
+    raw_fname = (sections.get("TEST_FILENAME", "").splitlines() or [f"test_vuln{default_ext}"])[0].strip().strip("`\"'")
+    safe_test_filename = os.path.basename(raw_fname) or f"test_vuln{default_ext}"
+    if safe_test_filename in (".", ".."):
+        safe_test_filename = f"test_vuln{default_ext}"
+
+    build_cmd = (sections.get("BUILD_CMD", "").splitlines() or [""])[0].strip()
+    if build_cmd.lower() in ("none", "n/a", '""', "''"):
+        build_cmd = ""
+    run_cmd = (sections.get("RUN_CMD", "").splitlines() or [""])[0].strip()
+
+    root_cause = sections.get("ROOT_CAUSE", "").strip() or "Memory/security defect (see Stage 1 analysis)"
+    secure_patch = _extract_code_block(sections.get("SECURE_PATCH", "")) if "```" in sections.get("SECURE_PATCH", "") else sections.get("SECURE_PATCH", "").strip()
+
+    return {
+        "test_filename": safe_test_filename,
+        "test_code": test_code,
+        "build_cmd": build_cmd,
+        "run_cmd": run_cmd,
+        "root_cause_summary": root_cause,
+        "secure_patch": secure_patch or "(See Stage 1 analysis)",
+    }
+
+def _build_compile_error_hint(err_log):
+    """Generates targeted compiler fix hints from clang/gcc error output for the auto-repair loop."""
+    hints = []
+    if "file not found" in err_log or "No such file or directory" in err_log:
+        hints.append(
+            "- A `#include \"...\"` header does not exist or has heavy unbuilt project dependencies. "
+            "REMOVE that `#include \"...\"` line and instead define minimal structs/macros/helper stubs inline using standard C headers only."
+        )
+    if "too many errors emitted" in err_log:
+        hints.append(
+            "- Including internal project headers pulled in complex build-system dependencies. "
+            "Remove all `#include \"...\"` project headers and make the test 100% self-contained using ONLY standard C headers (`<stdio.h>`, `<stdlib.h>`, `<string.h>`, `<stdint.h>`, `<unistd.h>`, `<limits.h>`, etc.) with the target vulnerable function logic inlined."
+        )
+    if "undefined reference to `main'" in err_log or "undefined reference to 'main'" in err_log:
+        hints.append("- Add an `int main(void)` entrypoint that invokes the test case.")
+    if "undefined reference to" in err_log:
+        hints.append("- A referenced project symbol is not linked (no .o/.a libraries exist). Inline the minimal target function and stub any external helper functions directly inside the test file.")
+    if any(fn in err_log for fn in ("strchr", "memset", "memcpy", "strcmp", "strlen", "strdup")):
+        hints.append("- Add `#include <string.h>` at the top of the file.")
+    if any(fn in err_log for fn in ("exit", "EXIT_FAILURE", "malloc", "calloc", "free")):
+        hints.append("- Add `#include <stdlib.h>` at the top of the file.")
+    if any(fn in err_log for fn in ("sleep", "read", "write", "close", "fork", "uid_t", "gid_t", "ssize_t")):
+        hints.append("- Add `#include <unistd.h>` and `#include <sys/types.h>` at the top of the file.")
+    if "wait(" in err_log or "waitpid" in err_log:
+        hints.append("- Add `#include <sys/wait.h>` at the top of the file.")
+    if "umask" in err_log or "mkdir" in err_log or "stat" in err_log:
+        hints.append("- Add `#include <sys/stat.h>` at the top of the file.")
+    if "CHAR_BIT" in err_log or "INT_MAX" in err_log or "PATH_MAX" in err_log:
+        hints.append("- Add `#include <limits.h>` at the top of the file.")
+    if "time_t" in err_log:
+        hints.append("- Add `#include <time.h>` at the top of the file.")
+    return "\n".join(hints) if hints else "- Fix the exact compiler errors shown above and keep the file completely self-contained with all required standard headers."
 
 def _build_manual_verification_section(case_name, test_filename, test_code, build_cmd, run_cmd, work_dir, project_path=""):
     """Generates a Stage 3 manual verification guide containing the exact test code and reproduction commands."""
@@ -258,6 +409,8 @@ def run_docker_qa_pipeline(target_result_dir):
 
     processed = _load_processed()
     confirmed_count = 0
+    fp_count = 0
+    err_count = 0
 
     for idx, (md_path, report_text) in enumerate(candidates, 1):
         case_name = os.path.splitext(os.path.basename(md_path))[0]
@@ -272,83 +425,63 @@ def run_docker_qa_pipeline(target_result_dir):
         os.makedirs(work_dir, exist_ok=True)
         project_path = _resolve_project_path(target_result_dir, case_name)
         rel_target_file = case_name.replace("__", "/")
-        print(f"[{idx}/{len(candidates)}] Running isolated verification: {case_name}")
+        default_ext = os.path.splitext(rel_target_file)[1].lower() or ".c"
+        if default_ext not in (".c", ".cpp", ".cc", ".py", ".rs", ".js", ".go", ".sh"):
+            default_ext = ".c"
 
-        src_ctx_note = (
-            f"1. The original project source tree is mounted read-only at `/project` (target file: `/project/{rel_target_file}`). "
-            "Relevant `-I/project/...` include flags are automatically added for C/C++ builds.\n"
-            "2. You may `#include` headers from `/project` if needed, or inline the minimal target function/struct logic if linking external object files is unnecessary.\n"
-            "3. NEVER use `echo` or `printf` in `run_cmd` to fake sanitizer or crash messages — `run_cmd` must only execute the compiled binary or test script."
-            if project_path else
-            "1. The isolated Docker container ONLY contains your single test file (`test_filename`).\n"
-            "2. Inline only the minimal vulnerable function/struct logic using standard library headers (`<stdio.h>`, `<stdlib.h>`, `<string.h>`, etc.).\n"
-            "3. NEVER use `echo` or `printf` in `run_cmd` to fake sanitizer or crash messages — `run_cmd` must only execute the compiled binary or test script."
+        source_snippet = _load_target_source_snippet(project_path, case_name, max_chars=4000)
+        source_section = (
+            f"\n[Original Target Source Excerpt (`{rel_target_file}`)]\n```\n{source_snippet}\n```\n"
+            if source_snippet else ""
         )
 
-        gen_prompt = f"""Based on the following security analysis report, write a minimal test program, build/run commands, and secure patch code
-to reproduce and verify the defect (boundary error, memory leak, unhandled exception, etc.) using AddressSanitizer or a unit test.
+        print(f"[{idx}/{len(candidates)}] Running isolated verification: {case_name}")
+
+        gen_prompt = f"""Based on the security analysis report and original source excerpt below, write a minimal, **compilable** verification harness
+to reproduce and test the suspected defect (buffer overflow, use-after-free, memory leak, boundary error, etc.) with AddressSanitizer/UBSan or a unit test.
 
 [Mandatory Rules]
-{src_ctx_note}
-3. Always separate the build (compile) step (`build_cmd`) and execution step (`run_cmd`). For compiled languages (C/C++/Rust), `build_cmd` MUST NOT be empty. For Python/scripts that require no build, set `build_cmd` to an empty string ("").
+1. The original source tree is mounted read-only at `/project` (unbuilt — there are NO `.o` or `.a` object files).
+2. NEVER invent nonexistent header filenames (like `#include "command.h"`) and NEVER reference `.o` files in `build_cmd`.
+3. Because large C/C++ projects have complex internal headers, prefer writing a **100% self-contained test file** using ONLY standard library headers (`<stdio.h>`, `<stdlib.h>`, `<string.h>`, `<stdint.h>`, `<unistd.h>`, `<limits.h>`, `<sys/stat.h>`, `<sys/wait.h>`, etc.) that faithfully reproduces the exact vulnerable function logic from the original source with minimal struct/helper stubs and an `int main(void)` entrypoint.
+4. NEVER use `echo` or `printf` in `run_cmd` to fake sanitizer or crash messages — `run_cmd` must only run the compiled binary or script (e.g., `./test_bin` or `python3 test_vuln.py`).
+5. Do NOT use JSON. Output strictly using the 6 section delimiters below:
 
-Respond strictly in the following JSON format only:
-{{
-  "test_filename": "test_vuln.c",
-  "test_code": "unit test source code...",
-  "build_cmd": "clang -fsanitize=address,undefined -g test_vuln.c -o test_bin",
-  "run_cmd": "./test_bin",
-  "root_cause_summary": "Summary of which code/logic causes the flaw",
-  "secure_patch": "Fixed secure coding patch code"
-}}
+===TEST_FILENAME===
+test_vuln{default_ext}
+===BUILD_CMD===
+clang -fsanitize=address,undefined -g test_vuln.c -o test_bin
+===RUN_CMD===
+./test_bin
+===ROOT_CAUSE===
+<1-2 sentences describing the exact defect in the target code>
+===SECURE_PATCH===
+```
+<concise secure coding fix>
+```
+===TEST_CODE===
+```
+<complete, self-contained compilable test program with int main(void)>
+```
 
 [Analysis Report]
-{report_text[:6000]}
+{report_text[:3500]}
+{source_section}
 """
         try:
-            raw_resp = ask_ollama(gen_prompt, response_format="json")
-            json_str = raw_resp[raw_resp.find("{"):raw_resp.rfind("}") + 1]
-            spec = json.loads(json_str)
-            required_keys = ("test_filename", "test_code", "run_cmd", "root_cause_summary", "secure_patch")
-            if not all(k in spec for k in required_keys):
-                raise ValueError(f"Missing required keys: {required_keys}")
-            safe_test_filename = os.path.basename(spec["test_filename"].strip())
-            if not safe_test_filename or safe_test_filename in (".", ".."):
-                raise ValueError(f"Invalid filename: {spec['test_filename']}")
-            build_cmd = (spec.get("build_cmd") or "").strip()
-            run_cmd = spec["run_cmd"].strip()
-            ext = os.path.splitext(safe_test_filename)[1].lower()
-            if not build_cmd:
-                if ext == ".c":
-                    build_cmd = f"clang -fsanitize=address,undefined -g {safe_test_filename} -o test_bin"
-                    run_cmd = "./test_bin"
-                elif ext in (".cpp", ".cc", ".cxx"):
-                    build_cmd = f"clang++ -fsanitize=address,undefined -g {safe_test_filename} -o test_bin"
-                    run_cmd = "./test_bin"
-                elif ext == ".rs":
-                    build_cmd = f"rustc {safe_test_filename} -o test_bin"
-                    run_cmd = "./test_bin"
-            if any(pat in run_cmd for pat in FAKE_RUN_CMD_PATTERNS):
-                raise ValueError(f"Rejected suspicious run_cmd containing fake output: {run_cmd}")
-            include_flags = _collect_include_flags(project_path, case_name, test_code=spec["test_code"])
+            raw_resp = ask_ollama(gen_prompt, system=QA_CODE_SYSTEM_PROMPT)
+            spec = _parse_cve_qa_spec(raw_resp, default_ext=default_ext)
+            safe_test_filename = spec["test_filename"]
+            build_cmd, run_cmd = _sanitize_build_and_run_cmds(
+                safe_test_filename, spec["build_cmd"], spec["run_cmd"]
+            )
+            test_code = spec["test_code"]
         except Exception as e:
             print(f"  -> [Skipped] Failed to generate test spec: {e}")
             processed[case_name] = "spec_error"
+            err_count += 1
             _save_processed(processed)
             continue
-
-        effective_build_cmd = _append_include_flags(build_cmd, include_flags)
-
-        with open(os.path.join(work_dir, safe_test_filename), "w", encoding="utf-8") as tf:
-            tf.write(spec["test_code"])
-
-        with open(os.path.join(work_dir, "qa_meta.json"), "w", encoding="utf-8") as mf:
-            json.dump({
-                "test_filename": safe_test_filename,
-                "build_cmd": effective_build_cmd,
-                "run_cmd": run_cmd,
-                "project_path": project_path,
-            }, mf, ensure_ascii=False, indent=2)
 
         docker_base_cmd = [
             "docker", "run", "--rm", "--network", "none", "--memory=2g", "--cpus=1",
@@ -359,21 +492,91 @@ Respond strictly in the following JSON format only:
         docker_base_cmd += ["-w", "/work", BASE_IMAGE_NAME, "/bin/sh", "-c"]
 
         try:
-            # Step 1: Isolated compile/build with original project headers mounted read-only at /src
-            if effective_build_cmd:
-                subprocess.run(
+            build_succeeded = True
+            effective_build_cmd = build_cmd
+
+            # Step 1: Isolated compile/build with up to MAX_REPAIR_ATTEMPTS automatic compiler-error repairs
+            for attempt in range(MAX_REPAIR_ATTEMPTS + 1):
+                include_flags = _collect_include_flags(project_path, case_name, test_code=test_code)
+                effective_build_cmd = _append_include_flags(build_cmd, include_flags) if build_cmd else ""
+
+                with open(os.path.join(work_dir, safe_test_filename), "w", encoding="utf-8") as tf:
+                    tf.write(test_code)
+
+                with open(os.path.join(work_dir, "qa_meta.json"), "w", encoding="utf-8") as mf:
+                    json.dump({
+                        "test_filename": safe_test_filename,
+                        "build_cmd": effective_build_cmd,
+                        "run_cmd": run_cmd,
+                        "project_path": project_path,
+                    }, mf, ensure_ascii=False, indent=2)
+
+                if not effective_build_cmd:
+                    build_succeeded = True
+                    break
+
+                build_proc = subprocess.run(
                     docker_base_cmd + [effective_build_cmd],
-                    check=True, capture_output=True, text=True, timeout=60
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60
                 )
+                if build_proc.returncode == 0:
+                    build_succeeded = True
+                    break
+
+                build_err_log = (build_proc.stderr or build_proc.stdout or "").strip()
+                err_tail = " | ".join(build_err_log.splitlines()[-3:])
+                if attempt < MAX_REPAIR_ATTEMPTS:
+                    hints = _build_compile_error_hint(build_err_log)
+                    print(f"  -> [Compile Failed -> Auto-repair retry {attempt + 1}/{MAX_REPAIR_ATTEMPTS}] {err_tail[:140]}")
+                    repair_prompt = f"""The verification test `{safe_test_filename}` failed to compile in Docker (`{effective_build_cmd}`).
+Fix all compiler/linker errors and return ONLY the complete fixed source code inside a single markdown code block.
+
+[Mandatory Fix Instructions]
+{hints}
+- Do NOT include nonexistent project headers or rely on `.o` files.
+- Keep the exact vulnerable logic from the original target code intact while using minimal inline structs/stubs and standard library headers.
+
+[Compiler Error Log]
+```
+{build_err_log[-1800:]}
+```
+
+[Previous Code]
+```
+{test_code}
+```"""
+                    try:
+                        rep_raw = ask_ollama(repair_prompt, system=QA_CODE_SYSTEM_PROMPT)
+                        fixed_code = _extract_code_block(rep_raw)
+                        if fixed_code.strip():
+                            test_code = fixed_code
+                            continue
+                    except Exception as re_err:
+                        print(f"  -> [Auto-repair failed] {re_err}")
+
+                print(f"  -> [Compile/Build Failed] Reason: {err_tail}")
+                with open(os.path.join(work_dir, "compile_error.log"), "w", encoding="utf-8") as ef:
+                    ef.write(build_err_log + "\n")
+                build_succeeded = False
+                processed[case_name] = "compile_error"
+                err_count += 1
+                break
+
+            if not build_succeeded:
+                continue
+
             # Step 2: Isolated execution of compiled binary/script
             proc = subprocess.run(
                 docker_base_cmd + [run_cmd],
-                capture_output=True, text=True, timeout=30
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30
             )
 
             combined_out = (proc.stdout + "\n" + proc.stderr).strip()
+            with open(os.path.join(work_dir, "qa_run.log"), "w", encoding="utf-8") as lf:
+                lf.write(f"exit_code={proc.returncode}\nrun_cmd={run_cmd}\n---\n{combined_out}\n")
+
             manual_guide = _build_manual_verification_section(
-                case_name, safe_test_filename, spec["test_code"], effective_build_cmd, run_cmd, work_dir, project_path=project_path
+                case_name, safe_test_filename, test_code, effective_build_cmd, run_cmd, work_dir, project_path=project_path
             )
 
             if is_confirmed_crash(proc.returncode, combined_out):
@@ -424,6 +627,7 @@ Respond strictly in the following JSON format only:
 
                 processed[case_name] = "verified"
             else:
+                fp_count += 1
                 print(f"  -> [False Positive Excluded] Flaw was not reproduced in sandbox test (exit={proc.returncode}).")
                 fp_md_path = os.path.join(FP_REPORT_DIR, f"{case_name}_FP.md")
                 fp_report = f"""# [False Positive Dismissed] Vulnerability Sandbox Verification Report: `{case_name}`
@@ -463,24 +667,21 @@ Executing the verification test inside the isolated Docker environment did not r
 
                 processed[case_name] = "false_positive"
 
-        except subprocess.CalledProcessError as e:
-            err_msg = (e.stderr or e.stdout or "").strip().splitlines()[-3:]
-            print(f"  -> [Compile/Build Failed] Reason: {' | '.join(err_msg)}")
-            processed[case_name] = "compile_error"
         except subprocess.TimeoutExpired:
             print("  -> [Timeout] Container build or execution timed out.")
             processed[case_name] = "timeout"
-            if any(pat in run_cmd for pat in FAKE_RUN_CMD_PATTERNS):
-                raise ValueError(f"Rejected suspicious run_cmd containing fake output: {run_cmd}")
-            include_flags = _collect_include_flags(project_path, case_name, test_code=spec["test_code"])
+            err_count += 1
         except Exception as e:
             print(f"  -> [Error] Exception during Docker execution: {e}")
             processed[case_name] = "runtime_error"
+            err_count += 1
         finally:
             _save_processed(processed)
 
     print(f"\n[Phase 2 Complete]")
     print(f" - Stage 2 Confirmed True Positives: {confirmed_count}")
+    print(f" - Stage 2 Dismissed False Positives: {fp_count}")
+    print(f" - Compile/Spec/Runtime Errors     : {err_count}")
     print(f" - Verified Reports Directory      : {VERIFIED_REPORT_DIR}")
     print(f" - False Positive Reports Directory: {FP_REPORT_DIR}")
     print(f" - Training Dataset                : {VERIFIED_DATASET}")
